@@ -1,0 +1,170 @@
+"""VoiceMatch — Speaker Recognition demo (Gradio + ECAPA).
+
+Cold-open path:  1. Enroll a few voices  →  2. Identify a clip
+Tabs: Enroll → Identify → Verify. Defaults to Identify once speakers exist.
+"""
+
+import logging
+
+import gradio as gr
+
+import engine
+import store
+from audio import AudioQualityError, prepare
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+log = logging.getLogger("voicematch.app")
+
+THRESHOLD_DEFAULT = 0.5  # cosine; tune on your mic before a demo (see README)
+
+
+# ── verdict / state rendering ────────────────────────────────────────────────
+def _banner(html_color: str, icon: str, headline: str, sub: str = "") -> str:
+    sub_html = f"<div style='font-size:0.95rem;opacity:0.85'>{sub}</div>" if sub else ""
+    return (
+        f"<div style='padding:18px 22px;border-radius:12px;background:{html_color};"
+        f"color:#0b0b0b;font-weight:700'>"
+        f"<div style='font-size:1.6rem'>{icon}&nbsp;{headline}</div>{sub_html}</div>"
+    )
+
+
+def _empty_banner(msg: str) -> str:
+    return (
+        "<div style='padding:18px 22px;border-radius:12px;background:#eef0f2;"
+        f"color:#333'>{msg}</div>"
+    )
+
+
+def _speaker_md() -> str:
+    sp = store.list_speakers()
+    if not sp:
+        return "_No speakers enrolled yet._"
+    return "\n".join(f"- **{s['name']}** — {s['samples']} sample(s)" for s in sp)
+
+
+# ── handlers ─────────────────────────────────────────────────────────────────
+def do_enroll(name, audio):
+    if not name or not name.strip():
+        return "⚠️ Enter a name first.", _speaker_md()
+    try:
+        wav = prepare(audio)
+    except AudioQualityError as e:
+        return f"⚠️ {e}", _speaker_md()
+    emb = engine.extract_embedding(wav)
+    n = store.enroll(name, emb, engine.MODEL_VERSION)
+    return f"✓ Enrolled **{name.strip()}** ({n} sample(s)).", _speaker_md()
+
+
+def do_identify(audio, threshold):
+    if not store.list_speakers():
+        return _empty_banner("Enroll a voice first → (Enroll tab)"), {}
+    try:
+        wav = prepare(audio)
+    except AudioQualityError as e:
+        return _empty_banner(f"⚠️ {e}"), {}
+    emb = engine.extract_embedding(wav)
+    results = store.identify(emb, engine.MODEL_VERSION, top_k=5)
+    if not results:
+        return _empty_banner("Enroll a voice first → (Enroll tab)"), {}
+    best = results[0]
+    bars = {r["name"]: max(0.0, r["score"]) for r in results}
+    if best["score"] >= threshold:
+        banner = _banner("#7ee787", "✅", f"MATCH: {best['name']}",
+                         f"score {best['score']:.2f}  (threshold {threshold:.2f})")
+    else:
+        banner = _banner("#ffd866", "⬜", "NO CONFIDENT MATCH",
+                         f"closest: {best['name']} {best['score']:.2f}  ·  "
+                         f"correctly rejected — not enrolled / below threshold")
+    return banner, bars
+
+
+def do_verify(name, audio, threshold):
+    if not name or not name.strip():
+        return _empty_banner("Enter the name to verify against.")
+    try:
+        wav = prepare(audio)
+    except AudioQualityError as e:
+        return _empty_banner(f"⚠️ {e}")
+    emb = engine.extract_embedding(wav)
+    score = store.verify(name, emb, engine.MODEL_VERSION)
+    if score is None:
+        return _empty_banner(f"No samples enrolled for “{name.strip()}” yet.")
+    if score >= threshold:
+        return _banner("#7ee787", "✅", f"VERIFIED: {name.strip()}",
+                       f"score {score:.2f}  (threshold {threshold:.2f})")
+    return _banner("#ff6b6b", "❌", f"REJECTED: not {name.strip()}",
+                   f"score {score:.2f}  (threshold {threshold:.2f})")
+
+
+def do_clear():
+    store.clear_all()
+    return "All enrollments cleared.", _speaker_md()
+
+
+def do_delete(name):
+    if name and name.strip():
+        store.delete_speaker(name)
+    return _speaker_md()
+
+
+# ── UI ───────────────────────────────────────────────────────────────────────
+def build() -> gr.Blocks:
+    store.init_db()
+    has_speakers = bool(store.list_speakers())
+
+    with gr.Blocks(title="VoiceMatch", theme=gr.themes.Soft()) as demo:
+        gr.Markdown(
+            "# 🎙️ VoiceMatch — Speaker Recognition\n"
+            "**1. Enroll a few voices  →  2. Identify a clip.**  "
+            "_Records voiceprints for demo use only. No liveness/anti-spoofing — "
+            "a recording can pass._"
+        )
+
+        with gr.Tabs(selected=("identify" if has_speakers else "enroll")):
+            with gr.Tab("1 · Enroll", id="enroll"):
+                en_name = gr.Textbox(label="Speaker name", placeholder="e.g. Budi")
+                en_audio = gr.Audio(sources=["microphone", "upload"], type="numpy",
+                                    label="Record or upload (add 2+ samples per person)")
+                en_btn = gr.Button("Enroll voice", variant="primary")
+                en_status = gr.Markdown()
+
+            with gr.Tab("2 · Identify", id="identify"):
+                id_audio = gr.Audio(sources=["microphone", "upload"], type="numpy",
+                                    label="Whose voice is this?")
+                id_thresh = gr.Slider(0.0, 1.0, value=THRESHOLD_DEFAULT, step=0.01,
+                                      label="Decision threshold (cosine)")
+                id_btn = gr.Button("Identify", variant="primary")
+                id_verdict = gr.HTML()
+                id_bars = gr.Label(label="Ranked candidates", num_top_classes=5)
+
+            with gr.Tab("Verify (1:1)", id="verify"):
+                vf_name = gr.Textbox(label="Claimed name")
+                vf_audio = gr.Audio(sources=["microphone", "upload"], type="numpy",
+                                    label="Is this that person?")
+                vf_thresh = gr.Slider(0.0, 1.0, value=THRESHOLD_DEFAULT, step=0.01,
+                                      label="Decision threshold (cosine)")
+                vf_btn = gr.Button("Verify", variant="primary")
+                vf_verdict = gr.HTML()
+
+        with gr.Accordion("Enrolled speakers & controls", open=True):
+            sp_list = gr.Markdown(_speaker_md())
+            with gr.Row():
+                del_name = gr.Textbox(label="Delete speaker by name", scale=3)
+                del_btn = gr.Button("Delete", scale=1)
+            clear_btn = gr.Button("⚠️ Clear all enrollments", variant="stop")
+            clear_status = gr.Markdown()
+
+        # wiring
+        en_btn.click(do_enroll, [en_name, en_audio], [en_status, sp_list])
+        id_btn.click(do_identify, [id_audio, id_thresh], [id_verdict, id_bars])
+        vf_btn.click(do_verify, [vf_name, vf_audio, vf_thresh], [vf_verdict])
+        del_btn.click(do_delete, [del_name], [sp_list])
+        clear_btn.click(do_clear, None, [clear_status, sp_list])
+
+    return demo
+
+
+if __name__ == "__main__":
+    log.info("loading model…")
+    engine.load_model()
+    build().launch()

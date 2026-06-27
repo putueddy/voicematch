@@ -1,0 +1,32 @@
+[project]
+name = "voicematch"
+version = "0.1.0"
+description = "Speaker Recognition (voice biometrics) demo — ECAPA + Gradio"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "gradio>=4.44",
+    "speechbrain>=1.0",
+    "torch",
+    "torchaudio",
+    "numpy",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+# Pin torch/torchaudio to the CPU wheels — no CUDA fragility, fast enough for
+# single-clip inference. Switch this index to a cuXXX one to use the GPU.
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+markers = ["slow: loads the ECAPA model (needs the model cached)"]
+# Fast by default: `uv run pytest`. Run the model test with `uv run pytest -m slow`.
+addopts = "-m 'not slow'"

@@ -1,0 +1,59 @@
+"""Pure-logic tests for audio preprocessing + quality gate — no model loaded."""
+
+import numpy as np
+import pytest
+
+import audio
+from audio import AudioQualityError, prepare
+
+
+def sine(seconds, sr, freq=220.0, amp=0.3):
+    t = np.linspace(0, seconds, int(seconds * sr), endpoint=False)
+    return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def test_none_rejected():
+    with pytest.raises(AudioQualityError):
+        prepare(None)
+
+
+def test_silent_clip_rejected():
+    silent = np.zeros(int(2 * audio.SAMPLE_RATE), dtype=np.float32)
+    with pytest.raises(AudioQualityError):
+        prepare((audio.SAMPLE_RATE, silent))
+
+
+def test_too_short_rejected():
+    short = sine(0.5, audio.SAMPLE_RATE)   # < MIN_DURATION_S
+    with pytest.raises(AudioQualityError):
+        prepare((audio.SAMPLE_RATE, short))
+
+
+def test_valid_clip_passes():
+    ok = sine(2.0, audio.SAMPLE_RATE)
+    out = prepare((audio.SAMPLE_RATE, ok))
+    assert out.dtype == np.float32
+    assert out.ndim == 1
+    assert len(out) / audio.SAMPLE_RATE >= audio.MIN_DURATION_S
+
+
+def test_resamples_48k_to_16k():
+    out = prepare((48000, sine(2.0, 48000)))
+    # ~2s at 16kHz regardless of input rate (trimming may shave a hair).
+    assert abs(len(out) - 2 * audio.SAMPLE_RATE) < 0.1 * audio.SAMPLE_RATE
+
+
+def test_stereo_downmixed_to_mono():
+    mono = sine(2.0, audio.SAMPLE_RATE)
+    stereo = np.stack([mono, mono], axis=1)   # (time, 2)
+    out = prepare((audio.SAMPLE_RATE, stereo))
+    assert out.ndim == 1
+
+
+def test_int16_pcm_scaled_before_gate():
+    # int16 sine at amp ~0.3 full-scale -> must scale to [-1,1] before RMS,
+    # otherwise the raw int RMS (~thousands) trivially passes for the wrong reason.
+    f = sine(2.0, audio.SAMPLE_RATE, amp=0.3)
+    pcm = (f * np.iinfo(np.int16).max).astype(np.int16)
+    out = prepare((audio.SAMPLE_RATE, pcm))
+    assert np.max(np.abs(out)) <= 1.0

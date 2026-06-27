@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+uv.lock
+# keep sample audio out of git unless you want to ship demo clips
+samples/**/*.wav
+samples/**/*.mp3
