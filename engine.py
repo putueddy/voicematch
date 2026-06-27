@@ -10,6 +10,7 @@
 """
 
 import logging
+import threading
 import time
 
 import numpy as np
@@ -27,24 +28,31 @@ SAMPLE_RATE = 16000
 EMB_DIM = 192
 
 _classifier = None
+_load_lock = threading.Lock()
 
 
 def load_model(savedir: str = "data/pretrained") -> EncoderClassifier:
-    """Load ECAPA once and pre-warm it (the first real inference is slow)."""
+    """Load ECAPA once and pre-warm it (the first real inference is slow).
+
+    Double-checked locking so concurrent first requests don't load twice.
+    """
     global _classifier
     if _classifier is not None:
         return _classifier
-    t0 = time.time()
-    _classifier = EncoderClassifier.from_hparams(
-        source=MODEL_SOURCE,
-        savedir=savedir,
-        run_opts={"device": "cpu"},
-    )
-    log.info("model loaded in %.1fs", time.time() - t0)
-    # Pre-warm: one dummy inference so the first user click isn't a multi-second
-    # "is it broken?" pause.
-    extract_embedding(np.zeros(SAMPLE_RATE, dtype=np.float32))
-    log.info("model warmed")
+    with _load_lock:
+        if _classifier is not None:
+            return _classifier
+        t0 = time.time()
+        _classifier = EncoderClassifier.from_hparams(
+            source=MODEL_SOURCE,
+            savedir=savedir,
+            run_opts={"device": "cpu"},
+        )
+        log.info("model loaded in %.1fs", time.time() - t0)
+        # Pre-warm: one dummy inference so the first user click isn't a
+        # multi-second "is it broken?" pause.
+        extract_embedding(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        log.info("model warmed")
     return _classifier
 
 
@@ -60,9 +68,14 @@ def extract_embedding(wav: np.ndarray) -> np.ndarray:
         # normalization, NOT L2. We do our own L2 below. Do not "fix" this.
         emb = _classifier.encode_batch(x, normalize=False)
     emb = emb.reshape(-1).detach().cpu().float().numpy()
-    assert emb.shape == (EMB_DIM,), f"unexpected embedding shape {emb.shape}"
+    # Explicit checks (not assert — assert is stripped under `python -O`).
+    if emb.shape != (EMB_DIM,):
+        raise ValueError(f"unexpected embedding shape {emb.shape}")
+    if not np.all(np.isfinite(emb)):
+        raise ValueError("model produced a non-finite embedding")
     norm = float(np.linalg.norm(emb))
-    if norm > 0:
-        emb = emb / norm
+    if norm == 0.0:
+        raise ValueError("model produced a zero embedding")
+    emb = emb / norm
     log.info("embedding in %.0fms", (time.time() - t0) * 1000)
     return emb.astype(np.float32)

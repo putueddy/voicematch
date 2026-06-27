@@ -80,3 +80,19 @@ def test_delete_and_clear(db):
 def test_enroll_blank_name_rejected(db):
     with pytest.raises(ValueError):
         store.enroll("  ", unit(1), VER, db)
+
+
+def test_malformed_blob_skipped_not_crash(db):
+    import sqlite3
+    store.enroll("Budi", unit(1), VER, db)
+    # Inject a corrupt (wrong-length) blob directly.
+    with sqlite3.connect(db) as conn:
+        sid = conn.execute("SELECT id FROM speakers WHERE name='Budi'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO samples(speaker_id, embedding, model_version) VALUES (?,?,?)",
+            (sid, b"\x00\x01\x02", VER),
+        )
+        conn.commit()
+    # identify must skip the bad blob and still score the good one, no crash.
+    res = store.identify(unit(1), VER, db_path=db)
+    assert res and res[0]["name"] == "Budi"

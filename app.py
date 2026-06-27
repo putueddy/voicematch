@@ -4,6 +4,7 @@ Cold-open path:  1. Enroll a few voices  →  2. Identify a clip
 Tabs: Enroll → Identify → Verify. Defaults to Identify once speakers exist.
 """
 
+import html
 import logging
 
 import gradio as gr
@@ -39,7 +40,10 @@ def _speaker_md() -> str:
     sp = store.list_speakers()
     if not sp:
         return "_No speakers enrolled yet._"
-    return "\n".join(f"- **{s['name']}** — {s['samples']} sample(s)" for s in sp)
+    # Escape names — they are user input rendered into Markdown/HTML.
+    return "\n".join(
+        f"- **{html.escape(s['name'])}** — {s['samples']} sample(s)" for s in sp
+    )
 
 
 # ── handlers ─────────────────────────────────────────────────────────────────
@@ -52,7 +56,7 @@ def do_enroll(name, audio):
         return f"⚠️ {e}", _speaker_md()
     emb = engine.extract_embedding(wav)
     n = store.enroll(name, emb, engine.MODEL_VERSION)
-    return f"✓ Enrolled **{name.strip()}** ({n} sample(s)).", _speaker_md()
+    return f"✓ Enrolled **{html.escape(name.strip())}** ({n} sample(s)).", _speaker_md()
 
 
 def do_identify(audio, threshold):
@@ -67,13 +71,14 @@ def do_identify(audio, threshold):
     if not results:
         return _empty_banner("Enroll a voice first → (Enroll tab)"), {}
     best = results[0]
-    bars = {r["name"]: max(0.0, r["score"]) for r in results}
+    best_name = html.escape(best["name"])
+    bars = {r["name"]: max(0.0, r["score"]) for r in results}  # gr.Label renders text-safe
     if best["score"] >= threshold:
-        banner = _banner("#7ee787", "✅", f"MATCH: {best['name']}",
+        banner = _banner("#7ee787", "✅", f"MATCH: {best_name}",
                          f"score {best['score']:.2f}  (threshold {threshold:.2f})")
     else:
         banner = _banner("#ffd866", "⬜", "NO CONFIDENT MATCH",
-                         f"closest: {best['name']} {best['score']:.2f}  ·  "
+                         f"closest: {best_name} {best['score']:.2f}  ·  "
                          f"correctly rejected — not enrolled / below threshold")
     return banner, bars
 
@@ -87,12 +92,13 @@ def do_verify(name, audio, threshold):
         return _empty_banner(f"⚠️ {e}")
     emb = engine.extract_embedding(wav)
     score = store.verify(name, emb, engine.MODEL_VERSION)
+    safe_name = html.escape(name.strip())
     if score is None:
-        return _empty_banner(f"No samples enrolled for “{name.strip()}” yet.")
+        return _empty_banner(f"No samples enrolled for “{safe_name}” yet.")
     if score >= threshold:
-        return _banner("#7ee787", "✅", f"VERIFIED: {name.strip()}",
+        return _banner("#7ee787", "✅", f"VERIFIED: {safe_name}",
                        f"score {score:.2f}  (threshold {threshold:.2f})")
-    return _banner("#ff6b6b", "❌", f"REJECTED: not {name.strip()}",
+    return _banner("#ff6b6b", "❌", f"REJECTED: not {safe_name}",
                    f"score {score:.2f}  (threshold {threshold:.2f})")
 
 

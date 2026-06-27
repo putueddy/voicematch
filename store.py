@@ -12,6 +12,7 @@ samples (robust to one noisy enrollment). Embeddings are L2-normalized, so cosin
 is a plain dot product.
 """
 
+import os
 import sqlite3
 from contextlib import closing
 
@@ -19,12 +20,23 @@ import numpy as np
 
 DB_PATH = "data/voicematch.db"
 EMB_DIM = 192
+_BLOB_BYTES = EMB_DIM * 4  # float32
 
 
 def _connect(db_path: str = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)  # data/ may not exist on fresh checkout
+    conn = sqlite3.connect(db_path, timeout=30)  # wait, don't throw, on lock
     conn.execute("PRAGMA foreign_keys = ON")  # make ON DELETE CASCADE work
     return conn
+
+
+def _stack_valid(rows) -> np.ndarray | None:
+    """Deserialize embedding blobs, skipping any with an unexpected byte length."""
+    good = [np.frombuffer(r[0], dtype=np.float32)
+            for r in rows if len(r[0]) == _BLOB_BYTES]
+    return np.stack(good) if good else None
 
 
 def init_db(db_path: str = DB_PATH) -> None:
@@ -88,9 +100,9 @@ def identify(probe: np.ndarray, model_version: str, top_k: int = 5,
                 "SELECT embedding FROM samples WHERE speaker_id=? AND model_version=?",
                 (sid, model_version),
             ).fetchall()
-            if not rows:
+            embs = _stack_valid(rows)
+            if embs is None:
                 continue
-            embs = np.stack([np.frombuffer(r[0], dtype=np.float32) for r in rows])
             sims = embs @ probe
             results.append({"name": name, "score": float(np.max(sims))})
     results.sort(key=lambda r: r["score"], reverse=True)
@@ -111,9 +123,9 @@ def verify(name: str, probe: np.ndarray, model_version: str,
             "SELECT embedding FROM samples WHERE speaker_id=? AND model_version=?",
             (row[0], model_version),
         ).fetchall()
-    if not rows:
+    embs = _stack_valid(rows)
+    if embs is None:
         return None
-    embs = np.stack([np.frombuffer(r[0], dtype=np.float32) for r in rows])
     return float(np.max(embs @ probe))
 
 

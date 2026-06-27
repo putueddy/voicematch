@@ -50,6 +50,30 @@ def test_stereo_downmixed_to_mono():
     assert out.ndim == 1
 
 
+def test_nan_audio_rejected():
+    bad = sine(2.0, audio.SAMPLE_RATE).copy()
+    bad[100] = np.nan
+    with pytest.raises(AudioQualityError):
+        prepare((audio.SAMPLE_RATE, bad))
+
+
+def test_invalid_sample_rate_rejected():
+    with pytest.raises(AudioQualityError):
+        prepare((0, sine(2.0, audio.SAMPLE_RATE)))
+
+
+def test_uint8_pcm_centered_on_midpoint():
+    # uint8 silence is 128, not 0 — must center, else it reads as full-scale DC.
+    silent_u8 = np.full(int(2 * audio.SAMPLE_RATE), 128, dtype=np.uint8)
+    with pytest.raises(AudioQualityError):   # centered -> ~0 -> rejected as silence
+        prepare((audio.SAMPLE_RATE, silent_u8))
+
+
+def test_long_clip_capped():
+    out = prepare((audio.SAMPLE_RATE, sine(40.0, audio.SAMPLE_RATE)))
+    assert len(out) <= audio.MAX_DURATION_S * audio.SAMPLE_RATE + 1
+
+
 def test_int16_pcm_scaled_before_gate():
     # int16 sine at amp ~0.3 full-scale -> must scale to [-1,1] before RMS,
     # otherwise the raw int RMS (~thousands) trivially passes for the wrong reason.
