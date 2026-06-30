@@ -6,22 +6,28 @@
   int16/PCM -> float[-1,1]  ──▶  stereo -> mono  ──▶  resample to 16kHz
         │
         ▼
-  trim leading/trailing silence
+  trim leading/trailing silence  ──▶  normalize browser-mic gain
         │
-        ▼  gate: too short OR too quiet?  ── yes ─▶ AudioQualityError
+        ▼  gate: too short OR near-silent?  ── yes ─▶ AudioQualityError
         ▼ no
-  mono float32 @ 16kHz
+  mono float32 @ 16kHz, normalized
 """
+
+import os
 
 import numpy as np
 import torch
 import torchaudio.functional as AF
+from gradio import processing_utils
 
 SAMPLE_RATE = 16000
-MIN_DURATION_S = 1.5      # after trimming
+MIN_DURATION_S = 0.75     # after trimming; browser mic captures can be low-level
 MAX_DURATION_S = 30.0     # cap so a huge upload can't tie up a worker
-RMS_FLOOR = 0.01          # mean energy below this (on float[-1,1]) ~ silence
-TRIM_FLOOR = 0.005        # per-sample abs threshold for edge-silence trimming
+RMS_FLOOR = 0.0015        # mean energy below this (on float[-1,1]) ~ silence
+PEAK_FLOOR = 0.02         # reject tiny clicks/noise that only briefly cross RMS
+TRIM_FLOOR = 0.0005       # low enough for quiet Brave/Chromium mic recordings
+TARGET_RMS = 0.05         # normalize accepted quiet clips before embedding
+MAX_GAIN = 30.0           # avoid amplifying barely-audible noise without bound
 
 
 class AudioQualityError(Exception):
@@ -66,27 +72,61 @@ def _trim_silence(arr: np.ndarray) -> np.ndarray:
     return arr[first:last]
 
 
+def _rms(arr: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
+
+
+def _peak(arr: np.ndarray) -> float:
+    return float(np.max(np.abs(arr))) if arr.size else 0.0
+
+
+def _normalize_gain(arr: np.ndarray) -> np.ndarray:
+    rms = _rms(arr)
+    peak = _peak(arr)
+    if rms <= 0.0 or peak <= 0.0:
+        return arr
+    gain = min(TARGET_RMS / rms, 0.95 / peak, MAX_GAIN)
+    if gain <= 1.0:
+        return arr
+    return arr * gain
+
+
 def prepare(audio_in) -> np.ndarray:
-    """audio_in: gr.Audio(type="numpy") -> (sr, ndarray) or None.
+    """audio_in: gr.Audio -> filepath, (sr, ndarray), or None.
 
     Returns mono float32 @ 16kHz. Raises AudioQualityError if empty/short/quiet.
     """
     if audio_in is None:
         raise AudioQualityError("No audio — record or upload a clip first.")
-    sr, data = audio_in
+    if isinstance(audio_in, (str, os.PathLike)):
+        try:
+            sr, data = processing_utils.audio_from_file(str(audio_in))
+        except Exception as e:
+            raise AudioQualityError("Could not read audio file.") from e
+    else:
+        sr, data = audio_in
     if not isinstance(sr, (int, float)) or sr <= 0:
         raise AudioQualityError("Invalid audio sample rate.")
     sr, arr = _to_float_mono(int(sr), data)
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise AudioQualityError("Audio is empty or corrupted.")
     arr = _resample(sr, arr)
+    raw_rms = _rms(arr)
     arr = _trim_silence(arr)
     if len(arr) > MAX_DURATION_S * SAMPLE_RATE:        # cap runaway uploads
         arr = arr[: int(MAX_DURATION_S * SAMPLE_RATE)]
     duration = len(arr) / SAMPLE_RATE
-    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
-    if not np.isfinite(rms) or duration < MIN_DURATION_S or rms < RMS_FLOOR:
+    rms = _rms(arr)
+    peak = _peak(arr)
+    if (
+        not np.isfinite(rms)
+        or not np.isfinite(raw_rms)
+        or duration < MIN_DURATION_S
+        or raw_rms < RMS_FLOOR
+        or peak < PEAK_FLOOR
+    ):
         raise AudioQualityError(
             "Speech too short or too quiet — record a bit longer and louder."
         )
+    arr = _normalize_gain(arr)
     return np.ascontiguousarray(arr, dtype=np.float32)

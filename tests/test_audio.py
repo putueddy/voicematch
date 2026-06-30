@@ -1,5 +1,7 @@
 """Pure-logic tests for audio preprocessing + quality gate — no model loaded."""
 
+import wave
+
 import numpy as np
 import pytest
 
@@ -35,6 +37,33 @@ def test_valid_clip_passes():
     assert out.dtype == np.float32
     assert out.ndim == 1
     assert len(out) / audio.SAMPLE_RATE >= audio.MIN_DURATION_S
+
+
+def test_valid_filepath_passes(tmp_path):
+    path = tmp_path / "voice.wav"
+    ok = sine(2.0, audio.SAMPLE_RATE)
+    pcm = (ok * np.iinfo(np.int16).max).astype(np.int16)
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(audio.SAMPLE_RATE)
+        f.writeframes(pcm.tobytes())
+    out = prepare(path)
+    assert out.dtype == np.float32
+    assert out.ndim == 1
+    assert len(out) / audio.SAMPLE_RATE >= audio.MIN_DURATION_S
+
+
+def test_quiet_browser_mic_recording_passes_with_gain_normalization():
+    clip = np.zeros(int(12 * audio.SAMPLE_RATE), dtype=np.float32)
+    speech = sine(0.95, audio.SAMPLE_RATE, amp=0.06)
+    start = 5 * audio.SAMPLE_RATE
+    clip[start : start + len(speech)] = speech
+
+    out = prepare((audio.SAMPLE_RATE, clip))
+
+    assert len(out) / audio.SAMPLE_RATE >= audio.MIN_DURATION_S
+    assert np.sqrt(np.mean(out ** 2)) == pytest.approx(audio.TARGET_RMS, rel=0.05)
 
 
 def test_resamples_48k_to_16k():
